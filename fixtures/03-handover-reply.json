@@ -1,0 +1,6 @@
+[
+  {"id":"wrong-correlation","desk":"resolver","action":"promote","args":{"binding":"coast","expected_active":"bind-coast","shadow":"offer-coast","challenge":"55149ca744f85c1bcb973f183c4f36fb9681a611e3c131032699ae0e44d73769","frame":{"j":"other","r":"7","s":"relay-receipt","t":1}}},
+  {"id":"takeover","desk":"resolver","action":"promote","args":{"binding":"coast","expected_active":"bind-coast","shadow":"offer-coast","challenge":"55149ca744f85c1bcb973f183c4f36fb9681a611e3c131032699ae0e44d73769","frame":{"j":"coast","r":"7","s":"relay-receipt","t":1}}},
+  {"id":"takeover-view","desk":"resolver","action":"delta","args":{"binding":"coast","after":2}},
+  {"id":"release-preview","desk":"resolver","action":"release","args":{"binding":"preview","expected_active":"bind-preview"}}
+]

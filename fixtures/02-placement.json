@@ -1,0 +1,10 @@
+[
+  {"id":"strict-press","desk":"wire","action":"preview","args":{"agreement":"strict","origin":"folio1","frame":{"job":"coast","layer":"winter","rev":7,"watermark":true},"wires":["press3"]}},
+  {"id":"projection-press","desk":"wire","action":"preview","args":{"agreement":"projected","origin":"folio1","frame":{"job":"coast","layer":"winter","rev":7,"watermark":true},"wires":["press3"]}},
+  {"id":"bind-coast","desk":"resolver","action":"bind","args":{"binding":"coast","agreement":"strict","zone":"east","origin":"folio1","frame":{"job":"coast","layer":"winter","rev":7,"watermark":true},"units":1}},
+  {"id":"blocked-second","desk":"resolver","action":"bind","args":{"binding":"preview","agreement":"strict","zone":"east","origin":"folio1","frame":{"job":"coast","layer":"winter","rev":7,"watermark":true},"units":1}},
+  {"id":"bind-preview","desk":"resolver","action":"bind","args":{"binding":"preview","agreement":"projected","zone":"east","origin":"folio1","frame":{"job":"coast","layer":"winter","rev":7,"watermark":true},"units":1}},
+  {"id":"relay","desk":"placement","action":"endpoint","args":{"endpoint":"east-relay","generation":1,"service":"render","zone":"east","wires":["relay2"],"scopes":["museum"],"capacity":1}},
+  {"id":"offer-coast","desk":"resolver","action":"offer","args":{"binding":"coast","expected_active":"bind-coast"}},
+  {"id":"wait-view","desk":"resolver","action":"delta","args":{"binding":"coast","after":1}}
+]
