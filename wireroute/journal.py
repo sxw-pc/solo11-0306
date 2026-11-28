@@ -4,11 +4,12 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from . import placement, resolver, wire
+from . import placement, release, resolver, wire
 from .storage import InputError, get, name, open_store, pack, projection, unit
 
 
 FAMILIES = {
+    "release": {"survey": release.survey, "report": release.report},
     "wire": {"codec": wire.register_codec, "transform": wire.register_transform,
              "grant": wire.grant, "preview": wire.preview},
     "placement": {"endpoint": placement.publish_endpoint, "check": placement.check},
