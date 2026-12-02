@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS view_changes (
     before TEXT, after TEXT NOT NULL, PRIMARY KEY(binding,revision)
 );
 CREATE TABLE IF NOT EXISTS dirty (binding TEXT PRIMARY KEY REFERENCES bindings(id));
+CREATE TABLE IF NOT EXISTS delegations (
+    id TEXT PRIMARY KEY, binding TEXT NOT NULL REFERENCES bindings(id),
+    ticket TEXT NOT NULL REFERENCES reservations(ticket), desk TEXT NOT NULL, spec TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delegation_receipts (
+    delegation TEXT PRIMARY KEY REFERENCES delegations(id), source TEXT NOT NULL, document TEXT NOT NULL
+);
 """
 
 
@@ -92,11 +99,22 @@ def open_store(path):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1):
+    if version not in (0, 1, 2):
         db.close()
         raise InputError(f"database schema {version} is not supported")
     if version == 0:
-        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1; COMMIT;")
+        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=2; COMMIT;")
+    elif version == 1:
+        db.executescript(
+            "BEGIN IMMEDIATE;\n"
+            "CREATE TABLE IF NOT EXISTS delegations (\n"
+            "    id TEXT PRIMARY KEY, binding TEXT NOT NULL REFERENCES bindings(id),\n"
+            "    ticket TEXT NOT NULL REFERENCES reservations(ticket), desk TEXT NOT NULL, spec TEXT NOT NULL\n"
+            ");\n"
+            "CREATE TABLE IF NOT EXISTS delegation_receipts (\n"
+            "    delegation TEXT PRIMARY KEY REFERENCES delegations(id), source TEXT NOT NULL, document TEXT NOT NULL\n"
+            ");\n"
+            "PRAGMA user_version=2; COMMIT;")
     return db
 
 
