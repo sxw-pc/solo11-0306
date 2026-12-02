@@ -14,7 +14,8 @@ FAMILIES = {
     "placement": {"endpoint": placement.publish_endpoint, "check": placement.check},
     "resolver": {"bind": resolver.bind, "offer": resolver.offer, "confirm": resolver.confirm,
                  "promote": resolver.promote, "cancel": resolver.cancel, "release": resolver.release,
-                 "delta": resolver.delta},
+                 "delta": resolver.delta, "handover": resolver.handover, "ack": resolver.acknowledge,
+                 "evict": resolver.evict},
 }
 
 

@@ -1,7 +1,11 @@
 import json
 
 from . import placement, wire
-from .storage import InputError, get, integer, name, pack, require
+from .storage import InputError, get, integer, name, pack, require, stamp
+
+
+MODES = ("frames", "snapshot")
+DUTY = "duty"
 
 
 def mark(db, binding):
@@ -144,20 +148,311 @@ def flush(db):
             revision = 1 if old is None else old["revision"] + 1
             db.execute("""INSERT INTO views VALUES (?,?,?) ON CONFLICT(binding)
                          DO UPDATE SET revision=excluded.revision,state=excluded.state""", (key, revision, encoded))
-            db.execute("INSERT INTO view_changes VALUES (?,?,?,?)", (key, revision, old["state"] if old else None, encoded))
+            db.execute("INSERT INTO view_changes VALUES (?,?,?,?,?)",
+                       (key, revision, old["state"] if old else None, encoded,
+                        stamp([old["state"] if old else None, encoded])))
             changed.append(key)
         db.execute("DELETE FROM dirty WHERE binding=?", (key,))
     return changed
 
 
-def delta(db, uid, binding, after=0):
+def view_revision(db, binding):
+    row = get(db, "SELECT revision FROM views WHERE binding=?", binding)
+    return row["revision"] if row else 0
+
+
+def frame_content(binding, reader, base, cut, payload):
+    """Deterministic material a reader re-hashes to prove its responsibility list."""
+    return {"binding": binding, "reader": reader, "mode": "frames", "base": base, "cut": cut, "payload": payload}
+
+
+def snapshot_content(binding, reader, cut, payload):
+    return {"binding": binding, "reader": reader, "mode": "snapshot", "cut": cut, "payload": payload}
+
+
+def reader_row(db, binding, reader):
+    return get(db, "SELECT * FROM readers WHERE binding=? AND reader=?", binding, name(reader))
+
+
+def revision_rows(db, binding, base, cut):
+    return db.execute("""SELECT revision,before,after,digest FROM view_changes
+                         WHERE binding=? AND revision>? AND revision<=? ORDER BY revision""",
+                      (binding, base, cut)).fetchall()
+
+
+def reader_rows(db, binding, reader, base, cut):
+    """A reader may still fetch an unacknowledged frame from its archived copy."""
+    archived = {row["revision"]: row for row in db.execute(
+        """SELECT revision,before,after,digest FROM handover_frames
+           WHERE binding=? AND reader=? AND revision>? AND revision<=? ORDER BY revision""",
+        (binding, reader, base, cut))}
+    for row in revision_rows(db, binding, base, cut):
+        archived[row["revision"]] = row
+    return [archived[key] for key in sorted(archived)]
+
+
+def decoded(row):
+    return {"revision": row["revision"], "before": json.loads(row["before"]) if row["before"] else None,
+            "after": json.loads(row["after"])}
+
+
+def change_at(db, binding, revision):
+    return get(db, "SELECT before,after FROM view_changes WHERE binding=? AND revision=?", binding, revision)
+
+
+def oldest_revision(db, binding, revision):
+    row = get(db, "SELECT MIN(revision) AS low FROM view_changes WHERE binding=?", binding)
+    return row["low"] if row["low"] is not None else revision + 1
+
+
+def parsed_approvals(approvals):
+    if approvals is None:
+        return []
+    if not isinstance(approvals, list) or not 1 <= len(approvals) <= 2:
+        raise InputError("approvals must list one or two identifiers")
+    keys = [name(value) for value in approvals]
+    if len(set(keys)) != len(keys):
+        raise InputError("duplicate approver")
+    return keys
+
+
+def handover(db, uid, binding, reader, mode=None, approvals=None, after=None, cut=None):
+    binding = name(binding)
+    assignment = require(db, "bindings", binding)
+    reader_key = name(reader)
+    if mode is not None and mode not in MODES:
+        raise InputError("handover mode must be frames or snapshot")
+    approvers = parsed_approvals(approvals)
+    if after is not None:
+        integer(after, 0, 10**12)
+    if cut is not None:
+        integer(cut, 0, 10**12)
+    flush(db)
+    prior = reader_row(db, binding, reader_key)
+    if prior is not None and prior["state"] != "active":
+        return {"status": "reader_not_active"}
+    if prior is None and get(db, "SELECT COUNT(*) FROM readers WHERE binding=?", binding)[0] >= 2:
+        return {"status": "reader_limit"}
+    if mode is None:
+        mode = prior["mode"] if prior is not None else ("frames" if after is not None else None)
+    if mode is None:
+        raise InputError("a new reader handover needs a mode")
+    if mode == "frames":
+        return frame_handover(db, uid, assignment, reader_key, base=after, cut=cut,
+                              approvers=approvers, prior=prior)
+    return snapshot_handover(db, uid, assignment, reader_key, cut=cut, after=after,
+                             approvers=approvers, prior=prior)
+
+
+def frame_handover(db, uid, assignment, reader_key, base, cut, approvers, prior):
+    binding = assignment["id"]
+    current = view_revision(db, binding)
+    if prior is not None:
+        if base is not None and base != prior["cursor"]:
+            return {"status": "predecessor_obligations", "cursor": prior["cursor"], "after": base}
+        base = prior["cursor"]
+    if base is None:
+        base = 0
+    if base > current:
+        return {"status": "unknown_revision", "revision": current}
+    if cut is None:
+        cut = current
+    if cut < base:
+        raise InputError("cut must not precede after")
+    if cut > current:
+        return {"status": "unknown_revision", "revision": current}
+    low = oldest_revision(db, binding, current)
+    if reader_key not in approvers:
+        return {"status": "handover_denied", "required_approvals": [reader_key]}
+    rows = reader_rows(db, binding, reader_key, base, cut)
+    expected = list(range(base + 1, cut + 1))
+    if base < cut and (not rows or rows[0]["revision"] > base + 1):
+        return {"status": "history_gap", "after": base, "first_available": rows[0]["revision"] if rows else low,
+                "cut": cut}
+    if [row["revision"] for row in rows] != expected:
+        present = {row["revision"] for row in rows}
+        missing = [revision for revision in expected if revision not in present]
+        return {"status": "history_gap", "after": base, "first_available": low, "missing": missing, "cut": cut}
+    payload = [decoded(row) for row in rows]
+    digest = stamp(frame_content(binding, reader_key, base, cut, payload))
+    db.execute("INSERT INTO handovers VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (uid, binding, reader_key, "frames", base, cut, "issued", pack(payload),
+                digest, pack(approvers)))
+    for row in rows:
+        received = pack({"revision": row["revision"], "before": row["before"], "after": row["after"]})
+        db.execute("INSERT INTO handover_frames VALUES (?,?,?,?,?,?,?,0)",
+                   (uid, binding, reader_key, row["revision"], row["before"], row["after"],
+                    stamp(received)))
+    if prior is None:
+        db.execute("INSERT INTO readers VALUES (?,?,?,?,?,?,NULL)",
+                   (binding, reader_key, "frames", base, base, "active"))
+    else:
+        # Issuing a package never advances what the prior package already accepted.
+        db.execute("UPDATE readers SET mode='frames' WHERE binding=? AND reader=?", (binding, reader_key))
+    return {"status": "handover_issued", "mode": "frames", "reader": reader_key, "base": base, "cut": cut,
+            "revision": cut, "responsibility": {"revisions": [row["revision"] for row in rows],
+                                                "proof": digest}}
+
+
+def snapshot_handover(db, uid, assignment, reader_key, cut, after, approvers, prior):
+    binding = assignment["id"]
+    current = view_revision(db, binding)
+    if cut is None:
+        cut = after if after is not None else current
+    if cut > current:
+        return {"status": "unknown_revision", "revision": current}
+    if after is not None and after > cut:
+        raise InputError("after must not follow the snapshot cut")
+    if reader_key not in approvers or DUTY not in approvers:
+        missing = ("duty" if DUTY not in approvers else "reader") if reader_key == DUTY else "duty"
+        return {"status": "handover_denied", "required_approvals": [missing], "independent": reader_key != DUTY}
+    recorded = change_at(db, binding, cut)
+    if recorded is None:
+        construct = "withdrawal" if assignment["released"] else "handover_pending"
+        return {"status": "snapshot_unavailable", "cut": cut, "construct": construct}
+    picture = json.loads(recorded["after"])
+    payload = {"cut": cut, "picture": picture}
+    digest = stamp(snapshot_content(binding, reader_key, cut, payload))
+    evidence = sorted({reader_key, DUTY} | set(approvers))
+    db.execute("INSERT INTO handovers VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (uid, binding, reader_key, "snapshot", cut if after is None else after, cut, "issued",
+                pack(payload), digest, pack(evidence)))
+    if prior is None:
+        db.execute("INSERT INTO readers VALUES (?,?,?,?,?,?,?)",
+                   (binding, reader_key, "snapshot", cut, cut, "active", pack(picture)))
+    else:
+        db.execute("UPDATE readers SET mode='snapshot',start=?,cursor=?,picture=? WHERE binding=? AND reader=?",
+                   (cut, cut, pack(picture), binding, reader_key))
+    return {"status": "handover_issued", "mode": "snapshot", "reader": reader_key, "start": cut, "revision": cut,
+            "picture": picture, "proof": {"scope": "cut_only", "digest": digest}, "approvals": evidence}
+
+
+def acknowledge(db, uid, binding, reader, mode=None, revisions=None, digest=None):
+    binding = name(binding)
+    require(db, "bindings", binding)
+    reader_key = name(reader)
+    issued = get(db, "SELECT * FROM handovers WHERE binding=? AND reader=? AND state='issued' ORDER BY rowid DESC",
+                 binding, reader_key)
+    if issued is None:
+        issued = get(db, "SELECT * FROM handovers WHERE binding=? AND reader=? ORDER BY rowid DESC",
+                     binding, reader_key)
+    if issued is None:
+        return {"status": "unknown_handover"}
+    if digest is not None:
+        issued = get(db, "SELECT * FROM handovers WHERE binding=? AND reader=? AND digest=?",
+                     binding, reader_key, digest)
+        if issued is None:
+            return {"status": "handover_digest_mismatch"}
+    if mode is not None and mode != issued["mode"]:
+        return {"status": "handover_mode_mismatch"}
+    if issued["mode"] == "snapshot":
+        db.execute("UPDATE handovers SET state='settled' WHERE id=?", (issued["id"],))
+        db.execute("UPDATE readers SET start=?,cursor=? WHERE binding=? AND reader=?",
+                   (issued["cut"], issued["cut"], binding, reader_key))
+        return {"status": "snapshot_acknowledged", "reader": reader_key, "cut": issued["cut"],
+                "proof": {"scope": "cut_only", "digest": issued["digest"], "picture": json.loads(issued["payload"])}}
+    frames = db.execute("SELECT * FROM handover_frames WHERE handover=? ORDER BY revision",
+                        (issued["id"],)).fetchall()
+    if revisions is None:
+        return {"status": "frame_acknowledgement_required", "reader": reader_key,
+                "revisions": [row["revision"] for row in frames]}
+    if not isinstance(revisions, list) or not all(type(value) is int and not isinstance(value, bool)
+                                                  for value in revisions):
+        raise InputError("acknowledged revisions must be integers")
+    covered = {row["revision"] for row in frames}
+    if not set(revisions) <= covered:
+        # The signature may name frames of an older still-open package.
+        for other in db.execute("SELECT * FROM handovers WHERE binding=? AND reader=? AND mode='frames' "
+                                "ORDER BY rowid DESC", (binding, reader_key)):
+            possible = {row["revision"] for row in db.execute(
+                "SELECT revision FROM handover_frames WHERE handover=?", (other["id"],))}
+            if set(revisions) <= possible:
+                issued, frames, covered = other, db.execute(
+                    "SELECT * FROM handover_frames WHERE handover=? ORDER BY revision", (other["id"],)).fetchall(), possible
+                break
+    wrong = sorted(set(revisions) - covered)
+    if wrong:
+        return {"status": "frame_obligation_mismatch", "revisions": wrong}
+    for revision in revisions:
+        db.execute("UPDATE handover_frames SET ack=1 WHERE handover=? AND revision=?", (issued["id"], revision))
+    remaining = [row["revision"] for row in db.execute(
+        "SELECT revision FROM handover_frames WHERE handover=? AND ack=0 ORDER BY revision", (issued["id"],))]
+    if not remaining:
+        db.execute("UPDATE handovers SET state='settled' WHERE id=?", (issued["id"],))
+    observed = reader_row(db, binding, reader_key)
+    cursor = observed["cursor"] if observed else 0
+    acked = {row["revision"] for row in db.execute(
+        "SELECT DISTINCT revision FROM handover_frames WHERE binding=? AND reader=? AND ack=1",
+        (binding, reader_key))}
+    while cursor + 1 in acked:
+        cursor += 1
+    db.execute("UPDATE readers SET cursor=? WHERE binding=? AND reader=?", (cursor, binding, reader_key))
+    return {"status": "frames_acknowledged", "reader": reader_key, "acknowledged": sorted(set(revisions)),
+            "remaining": remaining, "cursor": cursor}
+
+
+def evict(db, uid, binding, through):
+    binding = name(binding)
+    require(db, "bindings", binding)
+    integer(through, 0, 10**12)
+    flush(db)
+    outstanding = [row["revision"] for row in db.execute(
+        "SELECT revision FROM handover_frames WHERE binding=? AND ack=0 AND revision<=? ORDER BY revision",
+        (binding, through))]
+    if outstanding:
+        return {"status": "obligations_outstanding", "revisions": sorted(set(outstanding))}
+    rows = revision_rows(db, binding, 0, through)
+    if not rows:
+        return {"status": "evicted", "through": through, "removed": []}
+    db.execute("DELETE FROM view_changes WHERE binding=? AND revision<=?", (binding, through))
+    return {"status": "evicted", "through": through, "removed": [row["revision"] for row in rows]}
+
+
+def certificates(db, binding, reader):
+    return [{"mode": row["mode"], "base": row["base"], "cut": row["cut"], "digest": row["digest"],
+             "approvals": json.loads(row["approvals"])}
+            for row in db.execute("SELECT * FROM handovers WHERE binding=? AND reader=? ORDER BY rowid",
+                                  (binding, reader))]
+
+
+def delta(db, uid, binding, after=0, reader=None, cut=None):
     require(db, "bindings", binding)
     integer(after, 0, 10**12)
     flush(db)
-    view = get(db, "SELECT revision FROM views WHERE binding=?", binding)
-    if after > view[0]:
-        return {"status": "unknown_revision", "revision": view[0]}
-    changes = [{"revision": rev, "before": json.loads(before) if before else None, "after": json.loads(result)}
-               for rev, before, result in db.execute("""SELECT revision,before,after FROM view_changes
-                   WHERE binding=? AND revision>? ORDER BY revision""", (binding, after))]
-    return {"status": "delta", "revision": view[0], "changes": changes}
+    current = view_revision(db, binding)
+    if reader is None:
+        if after > current:
+            return {"status": "unknown_revision", "revision": current}
+        changes = [decoded(row) for row in revision_rows(db, binding, after, current)]
+        return {"status": "delta", "revision": current, "changes": changes}
+    observed = reader_row(db, binding, reader)
+    if observed is None:
+        return {"status": "unknown_reader", "revision": current}
+    if observed["mode"] == "snapshot":
+        picture = json.loads(observed["picture"]) if observed["picture"] else None
+        return {"status": "delta", "revision": current, "changes": [], "reader": observed["reader"],
+                "mode": "snapshot", "start": observed["start"],
+                "proof": {"scope": "cut_only", "cut": observed["start"], "picture": picture},
+                "handovers": certificates(db, binding, observed["reader"])}
+    base = observed["cursor"] if observed["cursor"] or not after else after
+    if base > current:
+        return {"status": "unknown_revision", "revision": current}
+    if cut is None:
+        cut = current
+    if cut > current:
+        return {"status": "unknown_revision", "revision": current}
+    rows = reader_rows(db, observed["binding"], observed["reader"], base, cut)
+    low = oldest_revision(db, binding, current)
+    if base < cut and (not rows or rows[0]["revision"] > base + 1):
+        return {"status": "history_gap", "after": base, "first_available": rows[0]["revision"] if rows else low,
+                "cut": cut}
+    number = [row["revision"] for row in rows]
+    if number != list(range(base + 1, base + 1 + len(number))) or number[-1:] != [cut]:
+        return {"status": "history_gap", "after": base, "first_available": rows[0]["revision"] if rows else low,
+                "cut": cut}
+    changes = [decoded(row) for row in rows]
+    digest = stamp(frame_content(binding, observed["reader"], base, cut, changes))
+    return {"status": "delta", "revision": current, "changes": changes, "reader": observed["reader"],
+            "mode": "frames", "responsibility": {"revisions": [row["revision"] for row in rows],
+                                                 "proof": digest},
+            "handovers": certificates(db, binding, observed["reader"])}

@@ -70,6 +70,34 @@ class Desk:
     def delta(self, uid, after=0, binding="coast"):
         return self.do(uid, "resolver", "delta", binding=binding, after=after)
 
+    def handover(self, uid, reader, **kwargs):
+        return self.do(uid, "resolver", "handover", binding=kwargs.pop("binding", "coast"),
+                       reader=reader, **kwargs)
+
+    def ack(self, uid, reader, **kwargs):
+        return self.do(uid, "resolver", "ack", binding=kwargs.pop("binding", "coast"),
+                       reader=reader, **kwargs)
+
+    def evict(self, uid, through, binding="coast"):
+        return self.do(uid, "resolver", "evict", binding=binding, through=through)
+
+    def snapshot(self, uid, reader, cut, approvals=None, binding="coast"):
+        return self.handover(uid, reader, mode="snapshot", cut=cut,
+                             approvals=approvals if approvals is not None else [reader, "duty"],
+                             binding=binding)
+
+    def frames(self, uid, reader, after, cut, approvals=None, binding="coast"):
+        return self.handover(uid, reader, mode="frames", after=after, cut=cut,
+                             approvals=approvals if approvals is not None else [reader], binding=binding)
+
+    def reader_delta(self, uid, reader, binding="coast", **kwargs):
+        return self.do(uid, "resolver", "delta", binding=binding, reader=reader, **kwargs)
+
+    def revisions(self, binding="coast"):
+        with closing(open_store(self.path)) as reader:
+            return [row[0] for row in reader.execute(
+                "SELECT revision FROM view_changes WHERE binding=? ORDER BY revision", (binding,))]
+
     def two_tickets(self):
         self.bind()
         self.endpoint()

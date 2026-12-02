@@ -81,9 +81,29 @@ CREATE TABLE IF NOT EXISTS views (
 );
 CREATE TABLE IF NOT EXISTS view_changes (
     binding TEXT NOT NULL REFERENCES bindings(id), revision INTEGER NOT NULL,
-    before TEXT, after TEXT NOT NULL, PRIMARY KEY(binding,revision)
+    before TEXT, after TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(binding,revision)
 );
 CREATE TABLE IF NOT EXISTS dirty (binding TEXT PRIMARY KEY REFERENCES bindings(id));
+"""
+
+HANDOVER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS readers (
+    binding TEXT NOT NULL REFERENCES bindings(id), reader TEXT NOT NULL,
+    mode TEXT NOT NULL, start INTEGER NOT NULL, cursor INTEGER NOT NULL,
+    state TEXT NOT NULL, picture TEXT, PRIMARY KEY(binding,reader)
+);
+CREATE TABLE IF NOT EXISTS handovers (
+    id TEXT PRIMARY KEY, binding TEXT NOT NULL REFERENCES bindings(id), reader TEXT NOT NULL,
+    mode TEXT NOT NULL, base INTEGER NOT NULL, cut INTEGER NOT NULL,
+    state TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, approvals TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handover_readers ON handovers(binding,reader,state);
+CREATE TABLE IF NOT EXISTS handover_frames (
+    handover TEXT NOT NULL REFERENCES handovers(id), binding TEXT NOT NULL, reader TEXT NOT NULL,
+    revision INTEGER NOT NULL, before TEXT, after TEXT NOT NULL, digest TEXT NOT NULL,
+    ack INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(handover,revision)
+);
+CREATE INDEX IF NOT EXISTS frame_obligations ON handover_frames(binding,revision,ack);
 """
 
 
@@ -96,7 +116,13 @@ def open_store(path):
         db.close()
         raise InputError(f"database schema {version} is not supported")
     if version == 0:
-        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1; COMMIT;")
+        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + HANDOVER_SCHEMA +
+                         "\nPRAGMA user_version=1; COMMIT;")
+    else:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(view_changes)")}
+        if "digest" not in columns:
+            db.execute("ALTER TABLE view_changes ADD COLUMN digest TEXT NOT NULL DEFAULT ''")
+        db.executescript(HANDOVER_SCHEMA)
     return db
 
 
