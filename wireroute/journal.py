@@ -4,7 +4,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from . import placement, resolver, wire
+from . import intake, placement, resolver, wire
 from .storage import InputError, get, name, open_store, pack, projection, unit
 
 
@@ -15,6 +15,9 @@ FAMILIES = {
     "resolver": {"bind": resolver.bind, "offer": resolver.offer, "confirm": resolver.confirm,
                  "promote": resolver.promote, "cancel": resolver.cancel, "release": resolver.release,
                  "delta": resolver.delta},
+    "intake": {"receive": intake.receive_file, "evidence": intake.record_evidence,
+               "admit": intake.admit_request, "fetch": intake.get_request,
+               "inspect": intake.inspect_file},
 }
 
 

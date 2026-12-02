@@ -84,6 +84,41 @@ CREATE TABLE IF NOT EXISTS view_changes (
     before TEXT, after TEXT NOT NULL, PRIMARY KEY(binding,revision)
 );
 CREATE TABLE IF NOT EXISTS dirty (binding TEXT PRIMARY KEY REFERENCES bindings(id));
+CREATE TABLE IF NOT EXISTS frame_files (
+    file_id TEXT PRIMARY KEY,
+    draft TEXT,
+    raw TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    candidates TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS frame_evidence (
+    evidence_id TEXT PRIMARY KEY,
+    file_id TEXT NOT NULL REFERENCES frame_files(file_id),
+    hash TEXT NOT NULL,
+    codec TEXT NOT NULL REFERENCES codecs(id),
+    role TEXT NOT NULL,
+    approver TEXT NOT NULL,
+    approval TEXT NOT NULL,
+    authority INTEGER NOT NULL CHECK(authority IN (0,1)),
+    created_event TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS frame_requests (
+    request_id TEXT PRIMARY KEY,
+    file_id TEXT NOT NULL REFERENCES frame_files(file_id),
+    hash TEXT NOT NULL,
+    lane TEXT NOT NULL CHECK(lane IN ('original','derived')),
+    origin TEXT NOT NULL REFERENCES codecs(id),
+    frame TEXT NOT NULL,
+    message TEXT NOT NULL,
+    business_key TEXT NOT NULL,
+    derived_from TEXT REFERENCES frame_requests(request_id),
+    evidence TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_event TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS frame_requests_file_lane ON frame_requests(file_id,lane);
+CREATE INDEX IF NOT EXISTS frame_evidence_file ON frame_evidence(file_id);
 """
 
 
@@ -97,6 +132,10 @@ def open_store(path):
         raise InputError(f"database schema {version} is not supported")
     if version == 0:
         db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1; COMMIT;")
+    else:
+        # Later tables are all CREATE ... IF NOT EXISTS, so an existing store picks
+        # up the offline-intake tables without touching its recorded data.
+        db.executescript(SCHEMA)
     return db
 
 
